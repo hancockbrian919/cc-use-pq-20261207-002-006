@@ -3,6 +3,7 @@ import { existing, hex, must, numeric, shape, word } from '../input.js';
 import { elapsed, evidenceInterval, forward, quorumEnvelope, validateInterval } from './intervals.js';
 import { verdict } from './exercises.js';
 import { proofBody } from './proofs.js';
+import { evaluateRoute } from './route-policy.js';
 
 export function exportBundle(db,id) {
   const e=existing(db.one(`SELECT est.*,r.epoch,r.quorum,r.max_width,r.max_rtt,r.expires AS round_end
@@ -121,4 +122,109 @@ function verifyDecision(envelope,proof,archive,authority) {
   must(canonical(body.interval)===canonical(interval) && body.outcome===verdict(interval,body.window),
     409,'ARCHIVE_DECISION_INTERVAL');
   return {exercise:body.exercise,service:body.service,request:body.request,outcome:body.outcome,interval};
+}
+
+const routeFields = ['id','firstTerminal','secondTerminal','firstTask','service',
+  'firstStarts','firstEnds','secondStarts','secondEnds','maxGapMs','author','approvedBy','revokedBy','created'];
+const routeDecisionFields = ['route','request','terminal','service','digest','proof','completion',
+  'completionInterval','interval','gap','maxGapMs','stage','outcome','epoch','observedAt','decidedAt'];
+
+function routePin(roster,id) {
+  must(roster instanceof Map,422,'ROSTER_REQUIRED');
+  const pin=roster.get(id);
+  must(pin && typeof pin.publicKey==='string',403,'EVIDENCE_UNPINNED',{id});
+  return pin.publicKey;
+}
+
+// Offline recomputation for a two-segment route evidence export. It replays
+// the quorum round bundles behind both legs' proofs, checks every signature,
+// reconstructs the completion interval C and each request interval N, and
+// re-derives the window and gap decisions. It proves historical consistency,
+// not current authorization.
+export function verifyRouteEvidence(evidence,authority,roster) {
+  shape(evidence,['route','completion','requests']);
+  const route=shape(evidence.route,routeFields);
+  word(route.id,'route');
+  for (const key of ['firstStarts','firstEnds','secondStarts','secondEnds','maxGapMs','created']) {
+    numeric(route[key],key);
+  }
+  must(route.firstEnds>route.firstStarts && route.secondEnds>route.secondStarts && route.maxGapMs>0,
+    403,'ROUTE_WINDOW_INVALID');
+  let completion=null;
+  let C=null;
+  if (evidence.completion!==null) {
+    const item=shape(evidence.completion,['digest','receivedAt','interval','firstOutcome',
+      'redeemedRequest','envelope','proofArchive','roundEvidence']);
+    numeric(item.receivedAt,'receivedAt');
+    const envelope=shape(item.envelope,['body','signature']);
+    const body=shape(envelope.body,['route','terminal','task','taskRef','nonce','proof']);
+    word(body.route,'route'); word(body.terminal,'terminal'); word(body.task,'task');
+    hex(body.taskRef,'taskRef'); hex(body.nonce,'nonce');
+    must(body.route===route.id && body.terminal===route.firstTerminal && body.task===route.firstTask,
+      403,'ROUTE_COMPLETION_BINDING');
+    authenticate(routePin(roster,body.terminal),'route-complete',envelope);
+    must(item.digest===commitment(envelope),403,'ROUTE_COMPLETION_DIGEST');
+    const proofCheck=verifyArchive(item.proofArchive,item.roundEvidence,authority,roster);
+    const proof=item.proofArchive.proof;
+    must(proof.body.id===body.proof.body.id && proof.body.terminal===body.terminal &&
+      proof.body.round===proofCheck.round,403,'ROUTE_COMPLETION_PROOF_BINDING');
+    C={lower:proof.body.lower,upper:proof.body.upper};
+    validateInterval(C);
+    must(canonical(item.interval)===canonical(C),409,'ROUTE_COMPLETION_INTERVAL');
+    const policy=evaluateRoute(route,C,C);
+    const expectedFirst=policy.stage==='first-window'?policy.outcome:'admitted';
+    must(item.firstOutcome===expectedFirst,409,'ROUTE_COMPLETION_FIRST_WINDOW');
+    completion={digest:item.digest,interval:C,firstOutcome:item.firstOutcome,
+      redeemedRequest:item.redeemedRequest};
+  }
+  const decisions=[];
+  let redeemed=false;
+  for (const item of evidence.requests) {
+    shape(item,['request','terminal','status','digest','envelope','observedAt','interval',
+      'completionDigest','decidedAt','acknowledgedAt','response','certificate','proofArchive','roundEvidence']);
+    word(item.request,'request'); word(item.terminal,'terminal');
+    numeric(item.observedAt,'observedAt');
+    const envelope=shape(item.envelope,['body','signature']);
+    const body=shape(envelope.body,['route','service','request','proof']);
+    must(body.route===route.id && body.request===item.request && body.service===route.service &&
+      item.terminal===route.secondTerminal,403,'ROUTE_ACCESS_BINDING');
+    authenticate(routePin(roster,item.terminal),'route-access',envelope);
+    must(item.digest===commitment(envelope),403,'ROUTE_ACCESS_DIGEST');
+    const proofCheck=verifyArchive(item.proofArchive,item.roundEvidence,authority,roster);
+    const proof=item.proofArchive.proof;
+    must(proof.body.id===body.proof.body.id && proof.body.terminal===route.secondTerminal &&
+      proof.body.round===proofCheck.round,403,'ROUTE_ACCESS_PROOF_BINDING');
+    const N=forward(proof.body,elapsed(item.proofArchive.issuedAt,item.observedAt));
+    validateInterval(N);
+    must(canonical(item.interval)===canonical(N),409,'ROUTE_ACCESS_INTERVAL');
+    if (item.status==='pending') {
+      must(item.response===null && item.certificate===null,409,'PENDING_HAS_DECISION');
+      decisions.push({request:item.request,status:'pending'});
+      continue;
+    }
+    must(item.status==='decided' && item.response && item.certificate,409,'ROUTE_REQUEST_STATUS');
+    const decision=shape(item.response,routeDecisionFields);
+    const certificate=shape(item.certificate,['body','signature']);
+    authenticate(authority,'route-decision',certificate);
+    must(canonical(certificate.body)===canonical(decision),403,'ROUTE_DECISION_CERTIFICATE');
+    must(decision.route===route.id && decision.request===item.request && decision.digest===item.digest &&
+      decision.proof===proof.body.id && decision.terminal===route.secondTerminal &&
+      decision.epoch===proof.body.epoch,403,'ROUTE_DECISION_BINDING');
+    must(canonical(decision.interval)===canonical(N),409,'ROUTE_DECISION_INTERVAL');
+    if (completion) {
+      must(decision.completion===completion.digest && item.completionDigest===completion.digest,
+        403,'ROUTE_DECISION_COMPLETION');
+      const expected=evaluateRoute(route,C,N);
+      must(decision.outcome===expected.outcome && decision.stage===expected.stage &&
+        canonical(decision.gap)===canonical(expected.gap) && decision.maxGapMs===expected.maxGapMs,
+        409,'ROUTE_DECISION_POLICY');
+      if (decision.outcome==='admitted') {
+        must(completion.redeemedRequest===item.request && !redeemed,409,'ROUTE_REDEMPTION_LINK');
+        redeemed=true;
+      }
+    }
+    decisions.push({request:item.request,status:'decided',outcome:decision.outcome,
+      completion:decision.completion,acknowledgedAt:item.acknowledgedAt});
+  }
+  return {status:'historically_verified',route:route.id,completion,decisions};
 }

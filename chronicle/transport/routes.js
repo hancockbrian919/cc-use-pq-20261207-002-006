@@ -6,6 +6,11 @@ import { audit,history } from '../authority/audit.js';
 import { exportBundle,proofArchive } from '../authority/bundle.js';
 import { integrity } from '../authority/integrity.js';
 import { preview,readiness,recentRounds,stationSummary } from '../authority/inspection.js';
+import {
+  ackRoute,approveRoute,listRoutes,requestRouteAccess,revokeRoute,routeDetail,routeRequests,
+  proposeRoute,submitCompletion
+} from '../authority/route-chain.js';
+import { routeEvidence } from '../authority/route-evidence.js';
 import { must, numeric } from '../input.js';
 
 const id = '([a-z][a-z0-9-]{0,47})';
@@ -54,6 +59,23 @@ export function routes(ctx) {
       return accessHistory(ctx,exercise,param(url,'limit',50),after[0]??'');
     },{query:['after','limit']}),
     route('POST','/terminal/access',['terminal'],({actor,body,at})=>requestAccess(ctx,actor,body,at),{json:true}),
+    route('POST','/routes',['operator'],({actor,body,at})=>proposeRoute(ctx,actor,body,at),{json:true}),
+    route('GET','/routes',managers,({url})=>listRoutes(ctx,param(url,'limit',100)),{query:['limit']}),
+    route('POST','/routes/'+id+'/approve',['reviewer'],({actor,args:[route],at})=>approveRoute(ctx,actor,route,at)),
+    route('POST','/routes/'+id+'/revoke',['reviewer'],({actor,args:[route],at})=>revokeRoute(ctx,actor,route,at)),
+    route('GET','/routes/'+id,managers,({args:[route]})=>routeDetail(ctx,route)),
+    route('GET','/routes/'+id+'/requests',managers,({args:[route],url})=>
+      routeRequests(ctx,route,param(url,'limit',100)),{query:['limit']}),
+    route('GET','/routes/'+id+'/evidence',['admin','auditor'],({args:[route]})=>routeEvidence(ctx.db,route)),
+    route('POST','/routes/'+id+'/complete',['terminal'],({actor,args:[route],body,at})=>{
+      must(body?.body?.route===route,404,'ROUTE_UNKNOWN');
+      return submitCompletion(ctx,actor,body,at);
+    },{json:true}),
+    route('POST','/routes/'+id+'/access',['terminal'],({actor,args:[route],body,at})=>{
+      must(body?.body?.route===route,404,'ROUTE_UNKNOWN');
+      return requestRouteAccess(ctx,actor,body,at);
+    },{json:true}),
+    route('POST','/routes/'+id+'/ack',['terminal'],({actor,args:[route],body,at})=>ackRoute(ctx,actor,route,body,at),{json:true}),
     route('GET','/rounds/'+digest+'/evidence',['admin','auditor'],({args:[round]})=>exportBundle(ctx.db,round)),
     route('GET','/proofs/'+digest+'/archive',['admin','auditor'],({args:[proof]})=>proofArchive(ctx.db,proof)),
     route('GET','/audit',['admin','auditor'],({url})=>

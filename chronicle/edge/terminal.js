@@ -8,6 +8,7 @@ export function terminal({client,key,authority,id,clock,maxTransit=500}) {
   numeric(maxTransit,'maxTransit',5,5000);
   const tickets=new Map();
   const outstanding=new Map();
+  const routePlans=new Map();
   let pendingTime=0;
 
   function prune(now) {
@@ -81,8 +82,48 @@ export function terminal({client,key,authority,id,clock,maxTransit=500}) {
     return response;
   }
 
+  async function useRoute(route,service,request,proofId) {
+    const handle=route+'/'+request;
+    let plan=routePlans.get(handle);
+    if(plan){
+      must(plan.id===proofId && plan.service===service,409,'LOCAL_REQUEST_CONFLICT');
+    }else{
+      prune(clock());
+      const ticket=tickets.get(proofId);
+      must(ticket,410,'LOCAL_PROOF_EXPIRED');
+      must(routePlans.size<100,409,'TOO_MANY_LOCAL_REQUESTS');
+      plan={id:proofId,service,envelope:signed(key,'route-access',{
+        route:word(route,'route'),service:word(service,'service'),request:word(request,'request'),
+        proof:ticket.proof
+      })};
+      routePlans.set(handle,plan);
+      tickets.delete(proofId);
+    }
+    let response;
+    try {
+      response=await client.request('/v1/routes/'+route+'/access','POST',plan.envelope);
+    } catch (error) {
+      if (error.status>=400 && error.status<500 && error.status!==429) {
+        routePlans.delete(handle);
+      }
+      throw error;
+    }
+    must(response.route===route && response.request===request && response.terminal===id &&
+      response.service===service && response.proof===proofId && response.digest===commitment(plan.envelope),
+    502,'ROUTE_ACCESS_REPLY_BINDING');
+    if(response.status!=='pending') routePlans.delete(handle);
+    return response;
+  }
+
+  async function ackRoute(route,request,digest) {
+    const envelope=signed(key,'route-ack',{
+      route:word(route,'route'),request:word(request,'request'),digest:hex(digest,'digest')
+    });
+    return client.request('/v1/routes/'+route+'/ack','POST',envelope);
+  }
+
   return {
-    time,use,
+    time,use,useRoute,ackRoute,
     interval(proofId){
       const now=clock();
       prune(now);

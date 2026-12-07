@@ -7,7 +7,10 @@ import { connect } from './transport/client.js';
 import { roundOperator } from './edge/round-operator.js';
 import { station } from './edge/station.js';
 import { terminal } from './edge/terminal.js';
-import { verifyArchive,verifyBundle } from './authority/bundle.js';
+import { routeFirst } from './edge/route-client.js';
+import { verifyArchive,verifyBundle,verifyRouteEvidence } from './authority/bundle.js';
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const json=async name=>JSON.parse(await readFile(resolve(name),'utf8'));
 function requireArgs(args,length){
@@ -29,8 +32,69 @@ async function run([action,...args]){
     return archivePath? verifyArchive(await json(archivePath),bundle,authority.publicKey,pins)
       :verifyBundle(bundle,authority.publicKey,pins);
   }
+  if(action==='verify-route'){
+    requireArgs(args,3);
+    const [evidencePath,authorityPath,rosterPath]=args;
+    const [evidence,authority,roster]=await Promise.all([json(evidencePath),json(authorityPath),json(rosterPath)]);
+    shape(authority,['publicKey']);
+    const pins=new Map(Object.entries(roster));
+    return verifyRouteEvidence(evidence,authority.publicKey,pins);
+  }
   const client=connect(process.env.CHRONICLE_URL??'http://127.0.0.1:8080',process.env.CHRONICLE_TOKEN);
   const operator=roundOperator(client);
+  if(action==='route-propose'){
+    requireArgs(args,1);
+    const input=shape(await json(args[0]),['id','firstTerminal','secondTerminal','firstTask','service',
+      'firstStarts','firstEnds','secondStarts','secondEnds','maxGapMs']);
+    return client.request('/v1/routes','POST',input);
+  }
+  if(action==='route-approve' || action==='route-revoke'){
+    requireArgs(args,1);
+    const verb=action==='route-approve'?'approve':'revoke';
+    return client.request('/v1/routes/'+args[0]+'/'+verb,'POST');
+  }
+  if(action==='route-status'){
+    requireArgs(args,1);
+    return client.request('/v1/routes/'+args[0]);
+  }
+  if(action==='route-evidence'){
+    requireArgs(args,1);
+    return client.request('/v1/routes/'+args[0]+'/evidence');
+  }
+  if(action==='route-complete'){
+    requireArgs(args,1);
+    const input=shape(await json(args[0]),['id','authority','route','task','taskRef','round'],['maxWidth']);
+    const bench=routeFirst({client,key:await keyFile(),authority:input.authority,id:input.id});
+    return bench.complete({route:input.route,task:input.task,taskRef:input.taskRef,
+      round:input.round,maxWidth:input.maxWidth??70});
+  }
+  if(action==='route-admit'){
+    requireArgs(args,1);
+    const input=shape(await json(args[0]),['id','authority','round','maxWidth','route','service','request'],
+      ['pollTries','pollDelayMs']);
+    const device=terminal({client,key:await keyFile(),id:input.id,authority:input.authority,clock:ticks});
+    const proof=await device.time(input.round,input.maxWidth);
+    let result=await device.useRoute(input.route,input.service,input.request,proof.id);
+    // The completion confirmation may still be in flight. Retry the SAME signed
+    // request (the device keeps its plan) until the center settles it or the
+    // local poll budget is exhausted; the route's own windows/gap are the deadline.
+    const tries=numeric(input.pollTries??30,'pollTries',1,300);
+    const delay=numeric(input.pollDelayMs??100,'pollDelayMs',1,5000);
+    for(let attempt=1;result.status==='pending' && attempt<tries;attempt++){
+      await sleep(delay);
+      result=await device.useRoute(input.route,input.service,input.request,proof.id);
+    }
+    if(result.status!=='pending'){
+      // Best-effort delivery confirmation so review can tell a decided route
+      // request whose workstation received the reply from one still unconfirmed.
+      try {
+        result.ack=await device.ackRoute(input.route,input.request,result.digest);
+      } catch (error) {
+        result.ack={acknowledged:false,error:error.message};
+      }
+    }
+    return result;
+  }
   if(action==='open'){
     requireArgs(args,1);
     const input=shape(await json(args[0]),['options','stations']);
